@@ -1,0 +1,35 @@
+[Script Info]
+Title: movio
+ScriptType: v4.00+
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+
+Style: Default,NotoSans-Regular,12.0,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,4,0,2,2,10,10,10,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:0:0.08,0:0:2.04,Default,,0000,0000,0000,,I'm about to reveal the one difference
+Dialogue: 0,0:0:2.10,0:0:4.28,Default,,0000,0000,0000,,between rich and wealthy that schools
+Dialogue: 0,0:0:4.32,0:0:6.46,Default,,0000,0000,0000,,never teach you. Most people think a
+Dialogue: 0,0:0:6.60,0:0:9.08,Default,,0000,0000,0000,,six-figure salary automatically makes
+Dialogue: 0,0:0:9.10,0:0:11.46,Default,,0000,0000,0000,,them wealthy, but they're actually stuck
+Dialogue: 0,0:0:11.52,0:0:13.54,Default,,0000,0000,0000,,in the biggest financial trap of our
+Dialogue: 0,0:0:13.62,0:0:15.82,Default,,0000,0000,0000,,generation. While rich people trade
+Dialogue: 0,0:0:15.84,0:0:17.86,Default,,0000,0000,0000,,their time for money through high-paying
+Dialogue: 0,0:0:17.94,0:0:20.50,Default,,0000,0000,0000,,jobs, they're still just one paycheck
+Dialogue: 0,0:0:20.58,0:0:22.64,Default,,0000,0000,0000,,away from losing it all. Here's the
+Dialogue: 0,0:0:22.70,0:0:25.06,Default,,0000,0000,0000,,brutal truth that changes everything:
+Dialogue: 0,0:0:25.10,0:0:27.18,Default,,0000,0000,0000,,Wealthy people don't work for money,
+Dialogue: 0,0:0:27.28,0:0:29.64,Default,,0000,0000,0000,,money works for them through assets like
+Dialogue: 0,0:0:29.72,0:0:32.20,Default,,0000,0000,0000,,rental properties, dividend stocks, and
+Dialogue: 0,0:0:32.30,0:0:35.06,Default,,0000,0000,0000,,businesses that generate income 24/7.
+Dialogue: 0,0:0:35.36,0:0:37.76,Default,,0000,0000,0000,,Rich people buy expensive cars and
+Dialogue: 0,0:0:37.80,0:0:39.76,Default,,0000,0000,0000,,designer clothes that drain their bank
+Dialogue: 0,0:0:39.86,0:0:42.16,Default,,0000,0000,0000,,accounts, while wealthy people invest in
+Dialogue: 0,0:0:42.20,0:0:44.64,Default,,0000,0000,0000,,appreciating assets that pay them while
+Dialogue: 0,0:0:44.66,0:0:46.50,Default,,0000,0000,0000,,they sleep. The real game changer is
+Dialogue: 0,0:0:46.56,0:0:48.30,Default,,0000,0000,0000,,understanding the simple shift from
+Dialogue: 0,0:0:48.36,0:0:50.22,Default,,0000,0000,0000,,earning money to owning money-making
+Dialogue: 0,0:0:50.28,0:0:51.02,Default,,0000,0000,0000,,machines.
