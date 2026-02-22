@@ -3,5 +3,4 @@ google-genai
 python-dotenv
 opencv-python
 sentence-transformers
-scikit-learn
 numpy

@@ -56,10 +56,13 @@ def analyze_video_with_gemini(video_path: str) -> str:
         time.sleep(7)
 
         # Create prompt for analysis
-        prompt = """Analyze this video clip and provide a detailed semantic annotation for B-roll matching purposes. 
-        Visual Description: What is happening in the video? Describe the main subjects, actions, and settings (2-3 sentences).
-        Be specific and focus on elements that would help match this clip to relevant video scripts. Avoid generic descriptions.
-        For the final annotation, Directly get to the point without preamble and post amble. Keep it consise."""
+        prompt = """Analyze this video clip and provide a structured annotation for B-roll matching. Return EXACTLY this format with no preamble:
+
+VISUAL: [1-2 sentence description of what's shown — subjects, actions, setting]
+TOPICS: [comma-separated abstract topic keywords, e.g. finance, productivity, health, technology, travel]
+USE-CASES: [comma-separated example narration phrases this clip would complement, e.g. "saving money", "working from home", "staying healthy"]
+
+Be specific. The TOPICS and USE-CASES should reflect what someone might be TALKING ABOUT when this clip is shown as B-roll, not just what's visually present."""
         
         # Generate annotation
         print(f"   Generating annotation...")

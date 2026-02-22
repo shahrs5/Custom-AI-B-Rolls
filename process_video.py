@@ -1,72 +1,125 @@
 #!/usr/bin/env python3
 """
 Main Video Processor
-Matches B-roll clips to main video based on captions and generates Submagic JSON.
+Matches B-roll clips to main video using a RAG pipeline:
+  Step 1 — Embed & retrieve top candidates per transcript chunk
+  Step 2 — Gemini re-ranks candidates to pick the best contextual match
 """
 
 import os
 import json
 import re
-from typing import List, Dict, Tuple
+import hashlib
+from pathlib import Path
+from typing import List, Dict, Optional
 from sentence_transformers import SentenceTransformer
-from sklearn.metrics.pairwise import cosine_similarity
 import numpy as np
+from google import genai
 from dotenv import load_dotenv
 
 load_dotenv()
 
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+# Embedding model — retrieval-optimized, same size as MiniLM
+EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+
+# Filler words / trivial text patterns to skip
+FILLER_PATTERNS = re.compile(
+    r"^(um+|uh+|ah+|oh+|like|yeah|okay|ok|so|and|but|right|you know|i mean)[\s.,!?]*$",
+    re.IGNORECASE,
+)
+
 
 def parse_ass_captions(caption_text: str) -> List[Dict]:
-    """
-    Parse ASS/SSA caption format to extract dialogue with timestamps.
-
-    Args:
-        caption_text: Raw ASS caption content
-
-    Returns:
-        List of dialogue segments with start/end times in seconds
-    """
+    """Parse ASS/SSA caption format to extract dialogue with timestamps."""
     segments = []
-
-    # Find all Dialogue lines
-    dialogue_pattern = r'Dialogue: \d+,(\d+):(\d+):(\d+\.\d+),(\d+):(\d+):(\d+\.\d+),.*?,,\d+,\d+,\d+,\d+,,(.*?)$'
+    # ASS format: Dialogue: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+    # Text is everything after the 9th comma. We capture timestamps + the rest.
+    dialogue_pattern = r'Dialogue: \d+,(\d+):(\d+):(\d+(?:\.\d+)?),(\d+):(\d+):(\d+(?:\.\d+)?),(.*)'
 
     for match in re.finditer(dialogue_pattern, caption_text, re.MULTILINE):
-        start_h, start_m, start_s = match.groups()[:3]
-        end_h, end_m, end_s = match.groups()[3:6]
-        text = match.group(7).strip()
+        start_h, start_m, start_s = match.group(1), match.group(2), match.group(3)
+        end_h, end_m, end_s = match.group(4), match.group(5), match.group(6)
+        rest = match.group(7)
 
-        # Convert to seconds
+        # Text is after the 6th comma in rest (Style,Name,MarginL,MarginR,MarginV,Effect,Text)
+        parts = rest.split(',', 6)
+        text = parts[6].strip() if len(parts) > 6 else rest.strip()
+        # Remove ASS override tags like {\pos(x,y)}
+        text = re.sub(r'\{[^}]*\}', '', text)
+        text = text.replace('\\N', ' ').replace('\\n', ' ').strip()
+
         start_time = int(start_h) * 3600 + int(start_m) * 60 + float(start_s)
         end_time = int(end_h) * 3600 + int(end_m) * 60 + float(end_s)
 
-        segments.append({
-            'start': start_time,
-            'end': end_time,
-            'duration': end_time - start_time,
-            'text': text
-        })
+        if text:
+            segments.append({
+                'start': start_time,
+                'end': end_time,
+                'duration': end_time - start_time,
+                'text': text
+            })
 
     return segments
 
 
+def parse_srt_captions(caption_text: str) -> List[Dict]:
+    """Parse SRT caption format to extract dialogue with timestamps."""
+    segments = []
+    # SRT format: index\ntimestamp --> timestamp\ntext\n\n
+    srt_pattern = re.compile(
+        r'\d+\s*\n'
+        r'(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*\n'
+        r'((?:(?!\n\n|\d+\s*\n\d{2}:\d{2}).+\n?)+)',
+        re.MULTILINE,
+    )
+
+    for match in srt_pattern.finditer(caption_text):
+        sh, sm, ss, sms = match.group(1), match.group(2), match.group(3), match.group(4)
+        eh, em, es, ems = match.group(5), match.group(6), match.group(7), match.group(8)
+        text = match.group(9).strip().replace('\n', ' ')
+
+        # Remove HTML-like tags (e.g. <i>, <b>)
+        text = re.sub(r'<[^>]+>', '', text)
+
+        start_time = int(sh) * 3600 + int(sm) * 60 + int(ss) + int(sms) / 1000
+        end_time = int(eh) * 3600 + int(em) * 60 + int(es) + int(ems) / 1000
+
+        if text:
+            segments.append({
+                'start': start_time,
+                'end': end_time,
+                'duration': end_time - start_time,
+                'text': text
+            })
+
+    return segments
+
+
+def parse_captions(caption_text: str, file_path: str) -> List[Dict]:
+    """Auto-detect caption format and parse."""
+    ext = Path(file_path).suffix.lower()
+    if ext == '.srt':
+        return parse_srt_captions(caption_text)
+    elif ext in ('.ass', '.ssa'):
+        return parse_ass_captions(caption_text)
+    else:
+        # Try ASS first, fall back to SRT
+        segments = parse_ass_captions(caption_text)
+        if not segments:
+            segments = parse_srt_captions(caption_text)
+        return segments
+
+
 def load_broll_library(library_path: str = "broll_library.json") -> List[Dict]:
-    """
-    Load B-roll library with annotations.
-
-    Args:
-        library_path: Path to B-roll library JSON
-
-    Returns:
-        List of B-roll entries
-    """
+    """Load B-roll library with annotations."""
     if not os.path.exists(library_path):
         raise FileNotFoundError(f"B-roll library not found: {library_path}")
 
     with open(library_path, 'r', encoding='utf-8') as f:
         library = json.load(f)
 
-    # Filter out entries with bad annotations
     valid_library = [
         entry for entry in library
         if entry.get('annotation') and
@@ -74,132 +127,16 @@ def load_broll_library(library_path: str = "broll_library.json") -> List[Dict]:
         'Failed' not in entry['annotation']
     ]
 
-    print(f" Loaded {len(valid_library)} valid B-roll clips (filtered from {len(library)} total)")
+    print(f"   Loaded {len(valid_library)} valid B-roll clips (filtered from {len(library)} total)")
     return valid_library
 
 
-def match_broll_to_segments(
+def combine_segments_into_chunks(
     segments: List[Dict],
-    broll_library: List[Dict],
-    coverage_percent: float = 40.0,
-    min_segment_duration: float = 3.0
+    min_duration: float = 5.0,
+    max_duration: float = 10.0,
 ) -> List[Dict]:
-    """
-    Match B-roll clips to transcript segments using semantic similarity.
-
-    Args:
-        segments: List of transcript segments
-        broll_library: List of B-roll entries with annotations
-        coverage_percent: Percentage of video to cover with B-roll (0-100)
-        min_segment_duration: Minimum duration for B-roll placement (seconds)
-
-    Returns:
-        List of B-roll placements with timing and userMediaId
-    """
-    print(f"\n🔍 Matching B-roll clips...")
-    print(f"   Target coverage: {coverage_percent}%")
-
-    # Load embedding model
-    print(f"   Loading embedding model...")
-    model = SentenceTransformer('all-MiniLM-L6-v2')
-
-    # Calculate total video duration
-    total_duration = segments[-1]['end'] if segments else 0
-    target_broll_duration = (total_duration * coverage_percent) / 100
-
-    print(f"   Video duration: {total_duration:.2f}s")
-    print(f"   Target B-roll duration: {target_broll_duration:.2f}s")
-
-    # Combine segments into larger chunks for better context
-    chunks = combine_segments_into_chunks(segments, min_duration=5.0)
-
-    print(f"   Created {len(chunks)} semantic chunks from {len(segments)} segments")
-
-    # Generate embeddings for chunks
-    chunk_texts = [chunk['text'] for chunk in chunks]
-    chunk_embeddings = model.encode(chunk_texts)
-
-    # Generate embeddings for B-roll annotations
-    broll_texts = [entry['annotation'] for entry in broll_library]
-    broll_embeddings = model.encode(broll_texts)
-
-    # Calculate similarity scores
-    similarity_matrix = cosine_similarity(chunk_embeddings, broll_embeddings)
-
-    # Select B-roll placements
-    placements = []
-    total_placed_duration = 0
-
-    # Sort chunks by length to prioritize longer segments
-    sorted_chunks = sorted(enumerate(chunks), key=lambda x: x[1]['duration'], reverse=True)
-
-    for chunk_idx, chunk in sorted_chunks:
-        if total_placed_duration >= target_broll_duration:
-            break
-
-        # Skip if chunk is too short
-        if chunk['duration'] < min_segment_duration:
-            continue
-
-        # Get top 3 matching B-rolls
-        chunk_similarities = similarity_matrix[chunk_idx]
-        top_indices = np.argsort(chunk_similarities)[-3:][::-1]
-
-        # Find best match that fits duration
-        best_match = None
-        best_score = 0
-
-        for idx in top_indices:
-            score = chunk_similarities[idx]
-            broll = broll_library[idx]
-            broll_duration = broll.get('duration', 0)
-
-            # Check if B-roll is long enough and score is good
-            if broll_duration >= min_segment_duration and score >= 0.3:
-                if score > best_score:
-                    best_score = score
-                    best_match = broll
-
-        if best_match:
-            # Calculate placement duration (use chunk duration, capped by B-roll duration)
-            placement_duration = min(chunk['duration'], best_match['duration'])
-
-            placements.append({
-                'userMediaId': best_match['userMediaId'],
-                'filename': best_match['filename'],
-                'startTime': chunk['start'],
-                'endTime': chunk['start'] + placement_duration,
-                'duration': placement_duration,
-                'similarity_score': float(best_score),
-                'matched_text': chunk['text'][:100] + '...' if len(chunk['text']) > 100 else chunk['text']
-            })
-
-            total_placed_duration += placement_duration
-
-    # Sort placements by start time
-    placements.sort(key=lambda x: x['startTime'])
-
-    # Remove overlaps
-    placements = remove_overlapping_placements(placements)
-
-    actual_coverage = (total_placed_duration / total_duration * 100) if total_duration > 0 else 0
-    print(f"\n Matched {len(placements)} B-roll clips")
-    print(f"   Actual coverage: {actual_coverage:.1f}% ({total_placed_duration:.2f}s)")
-
-    return placements
-
-
-def combine_segments_into_chunks(segments: List[Dict], min_duration: float = 5.0) -> List[Dict]:
-    """
-    Combine small segments into larger semantic chunks.
-
-    Args:
-        segments: List of small transcript segments
-        min_duration: Minimum duration for a chunk
-
-    Returns:
-        List of combined chunks
-    """
+    """Combine small segments into semantic chunks with a max duration cap."""
     if not segments:
         return []
 
@@ -212,19 +149,18 @@ def combine_segments_into_chunks(segments: List[Dict], min_duration: float = 5.0
 
     for segment in segments[1:]:
         current_duration = current_chunk['end'] - current_chunk['start']
+        gap = segment['start'] - current_chunk['end']
 
-        # If current chunk is long enough and there's a pause, start new chunk
-        if current_duration >= min_duration and (segment['start'] - current_chunk['end']) > 0.5:
+        # Start new chunk if: long enough + pause, OR hit max duration
+        if (current_duration >= min_duration and gap > 0.5) or current_duration >= max_duration:
             current_chunk['duration'] = current_chunk['end'] - current_chunk['start']
             chunks.append(current_chunk)
-
             current_chunk = {
                 'start': segment['start'],
                 'end': segment['end'],
                 'text': segment['text']
             }
         else:
-            # Extend current chunk
             current_chunk['end'] = segment['end']
             current_chunk['text'] += ' ' + segment['text']
 
@@ -235,36 +171,265 @@ def combine_segments_into_chunks(segments: List[Dict], min_duration: float = 5.0
     return chunks
 
 
+def _is_trivial_chunk(chunk: Dict, min_words: int = 3, min_duration: float = 2.0) -> bool:
+    """Check if a chunk is too short or filler text."""
+    if chunk['duration'] < min_duration:
+        return True
+    text = chunk['text'].strip()
+    if len(text.split()) < min_words:
+        return True
+    if FILLER_PATTERNS.match(text):
+        return True
+    return False
+
+
+# --- Embedding Index ---
+
+def _library_hash(broll_library: List[Dict]) -> str:
+    """Hash of annotation texts to detect changes."""
+    h = hashlib.md5()
+    for entry in broll_library:
+        h.update(entry.get('annotation', '').encode('utf-8'))
+    return h.hexdigest()
+
+
+def build_embedding_index(
+    broll_library: List[Dict],
+    model: SentenceTransformer,
+    cache_dir: str = ".",
+) -> np.ndarray:
+    """Embed all B-roll annotations. Caches to .npy file next to library."""
+    index_path = os.path.join(cache_dir, "broll_embeddings.npy")
+    hash_path = os.path.join(cache_dir, "broll_embeddings_hash.txt")
+
+    current_hash = _library_hash(broll_library)
+
+    # Check cache
+    if os.path.exists(index_path) and os.path.exists(hash_path):
+        with open(hash_path, 'r') as f:
+            cached_hash = f.read().strip()
+        if cached_hash == current_hash:
+            print("   Loading cached B-roll embeddings...")
+            return np.load(index_path)
+
+    # Build fresh
+    print(f"   Building embedding index for {len(broll_library)} clips...")
+    texts = [entry['annotation'] for entry in broll_library]
+    embeddings = model.encode(texts, normalize_embeddings=True)
+
+    np.save(index_path, embeddings)
+    with open(hash_path, 'w') as f:
+        f.write(current_hash)
+
+    return embeddings
+
+
+# --- Gemini Re-ranking ---
+
+def gemini_rerank(
+    chunk_text: str,
+    candidates: List[Dict],
+) -> Optional[int]:
+    """
+    Ask Gemini to pick the best B-roll match for a transcript chunk.
+    Returns the 0-based index of the best candidate, or None if nothing fits.
+    """
+    if not candidates:
+        return None
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+
+    candidate_list = ""
+    for i, c in enumerate(candidates):
+        candidate_list += f"\n[{i}] {c['filename']}: {c['annotation']}"
+
+    prompt = f"""You are matching B-roll video clips to a transcript segment.
+
+TRANSCRIPT: "{chunk_text}"
+
+CANDIDATE B-ROLL CLIPS:{candidate_list}
+
+Which clip best complements this transcript as B-roll? Consider topical relevance, not just visual similarity.
+Reply with ONLY the number (e.g. "0" or "2") of the best match, or "none" if nothing fits well."""
+
+    try:
+        try:
+            response = client.models.generate_content(
+                model='models/gemini-2.0-flash',
+                contents=[prompt],
+            )
+        except Exception as e:
+            if '404' in str(e):
+                response = client.models.generate_content(
+                    model='models/gemini-2.5-flash',
+                    contents=[prompt],
+                )
+            else:
+                raise
+
+        answer = response.text.strip().lower()
+        if answer == "none":
+            return None
+        # Extract first number from response
+        num_match = re.search(r'\d+', answer)
+        if num_match:
+            idx = int(num_match.group())
+            if 0 <= idx < len(candidates):
+                return idx
+        return None
+    except Exception as e:
+        print(f"   Gemini re-rank error: {e}")
+        return None
+
+
+# --- Main RAG Matching ---
+
+def match_broll_to_segments(
+    segments: List[Dict],
+    broll_library: List[Dict],
+    coverage_percent: float = 40.0,
+    min_segment_duration: float = 3.0,
+    library_path: str = "broll_library.json",
+) -> List[Dict]:
+    """
+    RAG-based B-roll matching:
+      1. Embed transcript chunks + B-roll annotations
+      2. Retrieve top-5 candidates per chunk via cosine similarity
+      3. Gemini re-ranks to pick the best contextual match
+    """
+    print(f"\n   Matching B-roll clips (RAG pipeline)...")
+    print(f"   Target coverage: {coverage_percent}%")
+
+    # Load embedding model
+    print(f"   Loading embedding model ({EMBEDDING_MODEL_NAME})...")
+    model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+
+    total_duration = segments[-1]['end'] if segments else 0
+    target_broll_duration = (total_duration * coverage_percent) / 100
+
+    print(f"   Video duration: {total_duration:.2f}s")
+    print(f"   Target B-roll duration: {target_broll_duration:.2f}s")
+
+    # Build chunks
+    chunks = combine_segments_into_chunks(segments, min_duration=5.0, max_duration=10.0)
+    # Filter trivial chunks
+    chunks = [c for c in chunks if not _is_trivial_chunk(c)]
+    print(f"   Created {len(chunks)} semantic chunks from {len(segments)} segments")
+
+    # Build/load embedding index
+    cache_dir = str(Path(library_path).parent)
+    broll_embeddings = build_embedding_index(broll_library, model, cache_dir)
+
+    # Embed transcript chunks
+    chunk_texts = [chunk['text'] for chunk in chunks]
+    chunk_embeddings = model.encode(chunk_texts, normalize_embeddings=True)
+
+    # Compute similarity matrix
+    similarity_matrix = chunk_embeddings @ broll_embeddings.T
+
+    # Track used B-roll clips for deduplication
+    used_broll_ids = set()
+
+    # Sort chunks by match quality (best top-1 similarity first)
+    chunk_max_scores = [float(np.max(similarity_matrix[i])) for i in range(len(chunks))]
+    sorted_chunk_indices = sorted(range(len(chunks)), key=lambda i: chunk_max_scores[i], reverse=True)
+
+    placements = []
+    total_placed_duration = 0
+
+    print(f"   Running Gemini re-ranking on top candidates...")
+
+    for chunk_idx in sorted_chunk_indices:
+        if total_placed_duration >= target_broll_duration:
+            break
+
+        chunk = chunks[chunk_idx]
+        if chunk['duration'] < min_segment_duration:
+            continue
+
+        # Retrieve top-5 candidates (excluding already-used clips)
+        chunk_similarities = similarity_matrix[chunk_idx]
+        top_indices = np.argsort(chunk_similarities)[::-1]
+
+        candidates = []
+        candidate_indices = []
+        for idx in top_indices:
+            if len(candidates) >= 5:
+                break
+            broll = broll_library[int(idx)]
+            broll_id = broll.get('userMediaId', broll.get('filename'))
+            if broll_id in used_broll_ids:
+                continue
+            if broll.get('duration', 0) < min_segment_duration:
+                continue
+            if chunk_similarities[int(idx)] < 0.15:
+                break  # Remaining scores too low
+            candidates.append(broll)
+            candidate_indices.append(int(idx))
+
+        if not candidates:
+            continue
+
+        # Gemini re-rank
+        best_local_idx = gemini_rerank(chunk['text'], candidates)
+
+        if best_local_idx is None:
+            # Fall back to top embedding match
+            best_local_idx = 0
+
+        best_match = candidates[best_local_idx]
+        best_score = float(chunk_similarities[candidate_indices[best_local_idx]])
+
+        # Place the B-roll
+        placement_duration = min(chunk['duration'], best_match['duration'])
+        broll_id = best_match.get('userMediaId', best_match.get('filename'))
+        used_broll_ids.add(broll_id)
+
+        placements.append({
+            'userMediaId': best_match['userMediaId'],
+            'filename': best_match['filename'],
+            'startTime': chunk['start'],
+            'endTime': chunk['start'] + placement_duration,
+            'duration': placement_duration,
+            'similarity_score': best_score,
+            'matched_text': chunk['text'][:100] + ('...' if len(chunk['text']) > 100 else ''),
+        })
+
+        total_placed_duration += placement_duration
+
+    # Sort by start time
+    placements.sort(key=lambda x: x['startTime'])
+
+    # Remove overlaps
+    placements = remove_overlapping_placements(placements)
+
+    # Recompute actual coverage after overlap removal
+    actual_placed = sum(p['duration'] for p in placements)
+    actual_coverage = (actual_placed / total_duration * 100) if total_duration > 0 else 0
+    print(f"\n   Matched {len(placements)} B-roll clips")
+    print(f"   Actual coverage: {actual_coverage:.1f}% ({actual_placed:.2f}s)")
+
+    return placements
+
+
 def remove_overlapping_placements(placements: List[Dict]) -> List[Dict]:
-    """
-    Remove overlapping B-roll placements, keeping higher scoring ones.
-
-    Args:
-        placements: List of B-roll placements sorted by start time
-
-    Returns:
-        List of non-overlapping placements
-    """
+    """Remove overlapping B-roll placements, keeping higher scoring ones."""
     if not placements:
         return []
 
-    # Sort by similarity score (descending)
     sorted_placements = sorted(placements, key=lambda x: x['similarity_score'], reverse=True)
 
     result = []
     for placement in sorted_placements:
-        # Check if it overlaps with any already selected placement
         overlaps = False
         for selected in result:
             if not (placement['endTime'] <= selected['startTime'] or
                    placement['startTime'] >= selected['endTime']):
                 overlaps = True
                 break
-
         if not overlaps:
             result.append(placement)
 
-    # Sort by start time for output
     result.sort(key=lambda x: x['startTime'])
     return result
 
@@ -274,20 +439,9 @@ def generate_submagic_json(
     placements: List[Dict],
     output_path: str = "output_submagic.json"
 ) -> Dict:
-    """
-    Generate Submagic API JSON configuration.
+    """Generate Submagic API JSON configuration."""
+    print(f"\n   Generating Submagic JSON...")
 
-    Args:
-        video_url: URL of the main video
-        placements: List of B-roll placements
-        output_path: Path to save JSON output
-
-    Returns:
-        Submagic JSON configuration
-    """
-    print(f"\n📝 Generating Submagic JSON...")
-
-    # Build items array for B-roll placements
     items = []
     for placement in placements:
         items.append({
@@ -297,17 +451,15 @@ def generate_submagic_json(
             "userMediaId": placement['userMediaId']
         })
 
-    # Build Submagic configuration
     config = {
         "videoUrl": video_url,
         "items": items
     }
 
-    # Save to file
     with open(output_path, 'w', encoding='utf-8') as f:
         json.dump(config, f, indent=2)
 
-    print(f" Saved Submagic JSON to: {output_path}")
+    print(f"   Saved Submagic JSON to: {output_path}")
     print(f"   Video: {video_url}")
     print(f"   B-roll placements: {len(items)}")
 
@@ -316,51 +468,44 @@ def generate_submagic_json(
 
 def process_video(
     video_url: str,
-    captions: str,
+    captions_text: str,
+    captions_path: str,
     coverage_percent: float = 40.0,
     output_path: str = "output_submagic.json",
     library_path: str = "broll_library.json"
 ):
-    """
-    Main function to process video and generate B-roll placements.
-
-    Args:
-        video_url: URL of the main video
-        captions: ASS format captions
-        coverage_percent: Target B-roll coverage percentage
-        output_path: Path to save output JSON
-        library_path: Path to B-roll library JSON
-    """
+    """Main function to process video and generate B-roll placements."""
     print("=" * 60)
-    print("🎬 VIDEO B-ROLL PROCESSOR")
+    print("   VIDEO B-ROLL PROCESSOR (RAG Pipeline)")
     print("=" * 60)
 
-    # Parse captions
-    print("\n📄 Parsing captions...")
-    segments = parse_ass_captions(captions)
-    print(f" Parsed {len(segments)} caption segments")
+    # Parse captions (auto-detect format)
+    print("\n   Parsing captions...")
+    segments = parse_captions(captions_text, captions_path)
+    print(f"   Parsed {len(segments)} caption segments")
 
     if not segments:
-        print(" No segments found in captions")
+        print("   No segments found in captions")
         return
 
     # Load B-roll library
-    print(f"\n📚 Loading B-roll library from {library_path}...")
+    print(f"\n   Loading B-roll library from {library_path}...")
     broll_library = load_broll_library(library_path)
 
     if not broll_library:
-        print(" No valid B-roll clips in library")
+        print("   No valid B-roll clips in library")
         return
 
-    # Match B-roll to segments
+    # Match B-roll to segments (RAG pipeline)
     placements = match_broll_to_segments(
         segments,
         broll_library,
-        coverage_percent=coverage_percent
+        coverage_percent=coverage_percent,
+        library_path=library_path,
     )
 
     if not placements:
-        print(" No B-roll matches found")
+        print("   No B-roll matches found")
         return
 
     # Generate Submagic JSON
@@ -368,16 +513,16 @@ def process_video(
 
     # Print summary
     print("\n" + "=" * 60)
-    print("📊 PROCESSING COMPLETE")
+    print("   PROCESSING COMPLETE")
     print("=" * 60)
-    print(f"🎥 Main video: {video_url[:50]}...")
-    print(f"📝 Caption segments: {len(segments)}")
-    print(f"🎞️  B-roll placements: {len(placements)}")
-    print(f"📄 Output saved to: {output_path}")
+    print(f"   Main video: {video_url[:50]}...")
+    print(f"   Caption segments: {len(segments)}")
+    print(f"   B-roll placements: {len(placements)}")
+    print(f"   Output saved to: {output_path}")
     print("=" * 60)
 
     # Print placement details
-    print("\n🎬 B-Roll Placement Details:")
+    print("\n   B-Roll Placement Details:")
     print("-" * 60)
     for i, placement in enumerate(placements, 1):
         print(f"\n[{i}] {placement['filename']}")
@@ -389,23 +534,22 @@ def process_video(
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Process video with B-roll matching")
+    parser = argparse.ArgumentParser(description="Process video with B-roll matching (RAG pipeline)")
     parser.add_argument("--video-url", type=str, required=True, help="Main video URL")
-    parser.add_argument("--captions", type=str, required=True, help="Path to ASS captions file")
-    parser.add_argument("--coverage", type=float, default=40.0, help="Target B-roll coverage % (default: 40)")
+    parser.add_argument("--captions", type=str, required=True, help="Path to captions file (.srt or .ass)")
+    parser.add_argument("--coverage", type=float, default=40.0, help="Target B-roll coverage %% (default: 40)")
     parser.add_argument("--output", type=str, default="output_submagic.json", help="Output JSON file")
     parser.add_argument("--library", type=str, default="broll_library.json", help="B-roll library JSON")
 
     args = parser.parse_args()
 
-    # Read captions file
     with open(args.captions, 'r', encoding='utf-8') as f:
         captions_text = f.read()
 
-    # Process video
     process_video(
         video_url=args.video_url,
-        captions=captions_text,
+        captions_text=captions_text,
+        captions_path=args.captions,
         coverage_percent=args.coverage,
         output_path=args.output,
         library_path=args.library

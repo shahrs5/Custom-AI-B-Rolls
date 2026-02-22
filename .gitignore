@@ -9,6 +9,7 @@ __pycache__/
 .Python
 env/
 venv/
+.venv/
 ENV/
 build/
 dist/
@@ -19,7 +20,12 @@ videos/
 
 # Output files
 broll_library.json
+output_submagic.json
 output/
+
+# Embedding cache
+broll_embeddings.npy
+broll_embeddings_hash.txt
 *.mp4
 *.mov
 *.avi

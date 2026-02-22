@@ -1,125 +1,121 @@
 # AI B-Roll Automation System
 
-Automatically upload B-roll videos to Submagic, extract metadata, and generate semantic annotations using Google Gemini.
+Automatically match B-roll clips to video transcripts using a RAG pipeline (embedding retrieval + Gemini re-ranking), then generate Submagic JSON for automated editing.
 
-## Setup Instructions
+## How It Works
+
+1. **Upload & Annotate** (`broll_uploader.py`) — Upload B-roll videos to Submagic and generate structured annotations with Gemini (visual description, topic keywords, use-case phrases)
+2. **Match & Place** (`script.py`) — Parse transcript captions, embed chunks + annotations with `BAAI/bge-small-en-v1.5`, retrieve top candidates, Gemini re-ranks for best contextual match
+3. **Output** — Generates Submagic JSON with timed B-roll placements
+
+## Setup
 
 ### 1. Install Dependencies
 
-Make sure you have **Python 3.9+** installed.
-
-**Create virtual environment and install packages:**
 ```bash
-# Create virtual environment
 python -m venv venv
 
-# Activate (Windows Git Bash/MSYS)
+# Windows Git Bash
 source venv/Scripts/activate
-
-# Or activate (Windows CMD)
-venv\Scripts\activate
-
-# Or activate (Mac/Linux)
+# Mac/Linux
 source venv/bin/activate
 
-# Install dependencies
 pip install -r requirements.txt
 ```
 
 ### 2. Configure API Keys
 
-1. Copy `.env.example` to `.env`:
-   ```bash
-   cp .env.example .env
-   ```
+```bash
+cp .env.example .env
+```
 
-2. Edit `.env` and add your API keys:
-   ```
-   SUBMAGIC_API_KEY=your_actual_submagic_api_key
-   GEMINI_API_KEY=your_actual_gemini_api_key
-   ```
+Edit `.env`:
+```
+SUBMAGIC_API_KEY=your_submagic_api_key
+GEMINI_API_KEY=your_gemini_api_key
+```
 
-**Where to get API keys:**
-- **Submagic API Key:** [Submagic Dashboard](https://app.submagic.co/) → Settings → API
-- **Gemini API Key:** [Google AI Studio](https://makersuite.google.com/app/apikey) (free tier available)
+- **Submagic:** [Dashboard](https://app.submagic.co/) > Settings > API
+- **Gemini:** [Google AI Studio](https://makersuite.google.com/app/apikey)
 
 ### 3. Add B-Roll Videos
 
-Place your B-roll video files in the `videos/` folder (will be created automatically).
-
-**Supported formats:** `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`, `.flv`, `.m4v`
+Place videos in the `videos/` folder. Supported: `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`, `.flv`, `.m4v`
 
 ## Usage
 
-### Process B-Roll Library
-
-Run the uploader to process all videos in the `videos/` folder:
+### Step 1: Build B-Roll Library
 
 ```bash
 python broll_uploader.py
+python broll_uploader.py --folder /path/to/videos --output my_library.json
 ```
 
-**Custom folder:**
+Each video is uploaded to Submagic and annotated by Gemini with structured metadata (visual description, topic keywords, use-case phrases).
+
+### Step 2: Fix/Re-annotate (optional)
+
 ```bash
-python broll_uploader.py --folder /path/to/your/videos
+# Re-annotate all clips with the updated prompt
+python fix_annotations.py --force
+
+# Only fix entries with errors
+python fix_annotations.py
 ```
 
-**Custom output file:**
+### Step 3: Match B-Roll to Video
+
 ```bash
-python broll_uploader.py --output my_library.json
+python script.py --video-url "https://example.com/video.mp4" --captions transcript.srt
+python script.py --video-url "https://example.com/video.mp4" --captions transcript.ass --coverage 50
 ```
 
-### What It Does
+**Options:**
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--video-url` | (required) | URL of the main video |
+| `--captions` | (required) | Path to caption file (.srt or .ass) |
+| `--coverage` | 40 | Target B-roll coverage percentage |
+| `--output` | output_submagic.json | Output JSON path |
+| `--library` | broll_library.json | B-roll library JSON path |
 
-For each video file:
-1. ✅ Extracts video duration using FFmpeg
-2. ✅ Uploads to Submagic and receives `userMediaId`
-3. ✅ Analyzes video content with Gemini Vision API
-4. ✅ Generates semantic annotation (description, themes, use cases)
-5. ✅ Saves metadata to `broll_library.json`
+## RAG Matching Pipeline
 
-### Output Format
+1. **Parse captions** — Auto-detects .srt/.ass format
+2. **Chunk transcript** — Combines segments into 5-10s semantic chunks, filters filler
+3. **Embed & retrieve** — `BAAI/bge-small-en-v1.5` embeddings, top-5 candidates per chunk via cosine similarity
+4. **Gemini re-rank** — Gemini Flash picks the best contextual match (or "none")
+5. **Deduplicate** — Each B-roll clip used at most once
+6. **Remove overlaps** — Higher-scoring placements kept, coverage recomputed
 
-The script generates `broll_library.json` with this structure:
+## Output Format
 
+`broll_library.json`:
 ```json
 [
   {
     "userMediaId": "cm123abc...",
     "filename": "office_worker.mp4",
     "duration": 12.5,
-    "annotation": "Visual Description: Person typing on laptop...\nKey Themes: productivity, remote work, technology\nSuggested Use Cases: Software tutorials, corporate presentations",
+    "annotation": "VISUAL: Person typing on laptop...\nTOPICS: productivity, remote work\nUSE-CASES: \"working from home\", \"office productivity\"",
     "uploadedAt": "2025-12-30 14:23:10"
   }
 ]
 ```
 
-## Features
-
-- **Crash Recovery:** Progress saved after each video (safe to interrupt and resume)
-- **Skip Duplicates:** Won't re-process videos already in library
-- **Rate Limiting:** 2-second delay between uploads to avoid API throttling
-- **Error Handling:** Continues processing even if individual videos fail
+`output_submagic.json`:
+```json
+{
+  "videoUrl": "https://example.com/video.mp4",
+  "items": [
+    { "type": "user-media", "startTime": 3.32, "endTime": 7.77, "userMediaId": "cm123abc..." }
+  ]
+}
+```
 
 ## Troubleshooting
 
-**"API key not found"**
-- Check that `.env` file exists (not `.env.example`)
-- Verify API keys are set correctly without quotes
-
-**"Upload failed"**
-- Check Submagic API key is valid
-- Verify you have available credits in Submagic account
-- Check file size (Submagic may have upload limits)
-
-**"Gemini processing failed"**
-- Verify Gemini API key is correct
-- Check video format is supported (MP4 recommended)
-- Try with a shorter video clip first
-
-## Next Steps
-
-Once your B-roll library is built, you can use it for:
-- **Video processing script** (match B-rolls to main video transcripts)
-- **Submagic JSON generation** (automated editing configurations)
-- **Batch video production** (scale to 50+ videos/week)
+- **"API key not found"** — Check `.env` exists with correct keys
+- **"Upload failed"** — Verify Submagic API key and account credits
+- **"Gemini processing failed"** — Check Gemini API key; try shorter clips
+- **0 segments parsed** — Verify caption file format matches extension (.srt/.ass)
